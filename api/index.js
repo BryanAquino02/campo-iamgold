@@ -2,41 +2,66 @@ import express from 'express';
 import { neon } from '@neondatabase/serverless';
 import { randomUUID } from 'node:crypto';
 import { maestros } from '../lib/maestros.js';
+import { usuarios } from '../lib/usuarios.js';
+import { firmar, verificar, hashPin } from '../lib/auth.js';
 
-const sql = neon(process.env.DATABASE_URL);
+let conexion;
+const sql = (strings, ...valores) => (conexion ??= neon(process.env.DATABASE_URL))(strings, ...valores);
+
 const app = express();
 app.use(express.json({ limit: '1mb' }));
 const TABLAS = ['salidas', 'respuestas', 'reportes'];
 
-app.get('/api/maestros', (_, res) => res.json(maestros));
+// Exige sesión válida y, si se indican, uno de los roles permitidos
+const requiere = (...roles) => (req, res, next) => {
+  const u = verificar(req.headers.authorization?.replace('Bearer ', ''));
+  if (!u) return res.status(401).json({ error: 'Sesión no válida' });
+  if (roles.length && !roles.includes(u.rol)) return res.status(403).json({ error: 'Sin permiso' });
+  req.usuario = u;
+  next();
+};
 
-// Recibe la cola de envío. Idempotente: reenviar el mismo id no duplica nada.
-app.put('/api/sync/:tabla/:id', async (req, res) => {
+app.post('/api/login', (req, res) => {
+  const { dni, pin } = req.body || {};
+  const u = usuarios.find((x) => x.dni === String(dni ?? '').trim());
+  if (!u || u.pinHash !== hashPin(String(pin ?? ''))) return res.status(401).json({ error: 'DNI o PIN incorrecto' });
+  const exp = Date.now() + 30 * 864e5; // 30 días: la sesión debe durar en campo sin señal
+  const usuario = { id: u.id, nombre: u.nombre, rol: u.rol, trabajadorId: u.trabajadorId };
+  res.json({ token: firmar({ ...usuario, exp }), usuario, exp });
+});
+
+// El trabajador solo recibe su propia ficha
+app.get('/api/maestros', requiere(), (req, res) => {
+  const { rol, trabajadorId } = req.usuario;
+  if (['supervisor', 'ingsst'].includes(rol)) return res.json(maestros);
+  res.json({ ...maestros, trabajadores: maestros.trabajadores.filter((t) => t.id === trabajadorId), vehiculos: [] });
+});
+
+app.put('/api/sync/:tabla/:id', requiere('supervisor', 'ingsst'), async (req, res) => {
   const { tabla, id } = req.params;
   if (!TABLAS.includes(tabla)) return res.status(400).json({ error: 'tabla desconocida' });
-  const datos = JSON.stringify(req.body);
+  const datos = JSON.stringify({ ...req.body, registradoPor: req.usuario.id });
   if (tabla === 'salidas') {
-    // la salida cambia de estado (EN_CAMPO -> CERRADA)
     await sql`insert into registros (id, tabla, datos) values (${id}, ${tabla}, ${datos}::jsonb)
               on conflict (id) do update set datos = excluded.datos, hora_servidor = now()`;
   } else {
-    // respuestas y reportes no se modifican: los duplicados se ignoran
     await sql`insert into registros (id, tabla, datos) values (${id}, ${tabla}, ${datos}::jsonb)
               on conflict (id) do nothing`;
   }
   res.json({ ok: true });
 });
 
-// La base registra un reporte recibido por radio o satelital
-app.post('/api/base/reporte', async (req, res) => {
+app.post('/api/base/reporte', requiere('consultor', 'ingsst'), async (req, res) => {
   const id = randomUUID();
-  const reporte = { id, salidaId: req.body.salidaId, medio: req.body.medio, contacto: true, origen: 'base', hora: new Date().toISOString() };
+  const reporte = {
+    id, salidaId: req.body.salidaId, medio: req.body.medio, contacto: true, origen: 'base',
+    hora: new Date().toISOString(), registradoPor: req.usuario.id,
+  };
   await sql`insert into registros (id, tabla, datos) values (${id}, 'reportes', ${JSON.stringify(reporte)}::jsonb)`;
   res.json({ ok: true });
 });
 
-// Tablero de la base: el vencimiento del reporte se calcula aquí, no en el celular
-app.get('/api/base', async (_, res) => {
+app.get('/api/base', requiere('consultor', 'ingsst', 'consulta'), async (_, res) => {
   const filas = await sql`select tabla, datos from registros where tabla in ('salidas', 'reportes')`;
   const salidas = filas.filter((f) => f.tabla === 'salidas').map((f) => f.datos);
   const reportes = filas.filter((f) => f.tabla === 'reportes').map((f) => f.datos);
@@ -50,4 +75,5 @@ app.get('/api/base', async (_, res) => {
   }));
 });
 
+export default app;
 export default app;
