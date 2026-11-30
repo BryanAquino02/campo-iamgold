@@ -1,4 +1,5 @@
-const hoy = () => new Date().toISOString().slice(0, 10);
+export const hoy = () => new Date().toISOString().slice(0, 10);
+export const diasHasta = (f) => Math.ceil((new Date(f) - new Date(hoy())) / 864e5);
 const vigente = (f) => !!f && f >= hoy();
 
 export function faltasTrabajador(t, conduce) {
