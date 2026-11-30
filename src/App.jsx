@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
-import { db, guardar, uuid, ahora, sincronizar, api, leerSesion, guardarSesion, borrarSesion, descargarMaestros } from './db';
+import { db, guardar, uuid, ahora, sincronizar, api, leerSesion, guardarSesion, borrarSesion, descargarMaestros, descargarPreusos } from './db';
 import { bloqueos, faltasTrabajador, diasHasta } from './reglas';
 import { VISTAS, ETIQUETAS, puede } from './permisos';
 
@@ -70,6 +70,7 @@ export default function App() {
       {actual === 'estado' && <MiEstado usuario={usuario} />}
       {actual === 'campo' && <Campo />}
       {actual === 'base' && <Base usuario={usuario} />}
+      {actual === 'preuso' && <PreUso usuario={usuario} />}
     </main>
   );
 }
@@ -187,6 +188,8 @@ function Campo() {
   );
 }
 
+const VIGENCIA_PREUSO = 12 * 3600e3;
+
 function NuevaSalida({ m }) {
   const [equipo, setEquipo] = useState([]);
   const [conductorId, setConductor] = useState('');
@@ -195,7 +198,25 @@ function NuevaSalida({ m }) {
   const [retorno, setRetorno] = useState('');
   const [resp, setResp] = useState({});
 
-  const b = bloqueos({ m, equipo, conductorId, vehiculoId, resp });
+  // Trae los pre-usos del servidor cada 10 s mientras haya señal
+  useEffect(() => {
+    const traer = () => descargarPreusos().catch(() => {});
+    traer();
+    const i = setInterval(traer, 10000);
+    return () => clearInterval(i);
+  }, []);
+
+  // Último pre-uso válido (12 h) de ese conductor para ese vehículo
+  const preuso = useLiveQuery(async () => {
+    if (!vehiculoId || !conductorId) return null;
+    const lista = await db.preusos.where('vehiculoId').equals(vehiculoId).toArray();
+    return lista
+      .filter((p) => p.conductorId === conductorId && Date.now() - new Date(p.hora).getTime() < VIGENCIA_PREUSO)
+      .sort((a, b) => a.hora.localeCompare(b.hora))
+      .at(-1) ?? null;
+  }, [vehiculoId, conductorId], null);
+
+  const b = bloqueos({ m, equipo, conductorId, vehiculoId, resp, preuso });
   if (!ruta.trim()) b.push('Indica la ruta');
   if (!retorno) b.push('Indica la hora prevista de retorno');
 
@@ -209,7 +230,7 @@ function NuevaSalida({ m }) {
       await guardar('respuestas', { id: uuid(), salidaId, controlId: c.id, ...resp[c.id], hora: ahora(), gps });
     }
     await guardar('salidas', {
-      id: salidaId, estado: 'EN_CAMPO', equipo, conductorId, vehiculoId, ruta,
+      id: salidaId, estado: 'EN_CAMPO', equipo, conductorId, vehiculoId, preusoId: preuso.id, ruta,
       retornoPrevisto: new Date(retorno).toISOString(), horaInicio: ahora(), gps,
     });
     sincronizar();
@@ -232,6 +253,15 @@ function NuevaSalida({ m }) {
         <option value="">Vehículo…</option>
         {m.vehiculos.map((v) => <option key={v.id} value={v.id}>{v.placa}</option>)}
       </select>
+
+      {vehiculoId && conductorId && (
+        <p className={!preuso ? '' : preuso.resultado === 'APTO' ? 'ok' : 'bloqueo'}>
+          {!preuso
+            ? '⏳ Pre-uso: esperando al conductor…'
+            : `${preuso.resultado === 'APTO' ? '✅ Pre-uso APTO' : '⛔ Pre-uso NO APTO'} · ${preuso.conductor} · ${fmt(preuso.hora)}${preuso.observaciones ? ` · ${preuso.observaciones}` : ''}`}
+        </p>
+      )}
+
       <input placeholder="Ruta" value={ruta} onChange={(e) => setRuta(e.target.value)} />
       <label>
         Retorno previsto <input type="datetime-local" value={retorno} onChange={(e) => setRetorno(e.target.value)} />
@@ -259,7 +289,6 @@ function NuevaSalida({ m }) {
     </>
   );
 }
-
 function EnCampo({ salida, m }) {
   const reportes = useLiveQuery(() => db.reportes.where('salidaId').equals(salida.id).sortBy('hora'), [salida.id], []);
   const [medio, setMedio] = useState('Radio');
@@ -367,6 +396,93 @@ function Base({ usuario }) {
           ))}
         </tbody>
       </table>
+    </section>
+  );
+}
+function PreUso({ usuario }) {
+  const maestros = useLiveQuery(() => db.maestros.get('m'), []);
+  useEffect(() => { descargarMaestros().catch(() => {}); }, []);
+  const [vehiculoId, setVehiculo] = useState('');
+  const [items, setItems] = useState({});
+  const [obs, setObs] = useState('');
+  const recientes = useLiveQuery(
+    () => db.preusos.where('conductorId').equals(usuario.trabajadorId ?? '').reverse().sortBy('hora'),
+    [usuario.trabajadorId], [],
+  );
+
+  const m = maestros?.data;
+  if (!m?.preuso) return <p>Conéctate para descargar el check list de pre-uso.</p>;
+  const t = m.trabajadores.find((x) => x.id === usuario.trabajadorId);
+  if (!t) return <p>Tu usuario no tiene una ficha de trabajador asociada.</p>;
+  const faltas = faltasTrabajador(t, true);
+  if (faltas.length) return <p className="bloqueo">No estás habilitado para conducir: {faltas.join(', ')} vencido o faltante.</p>;
+
+  const pendientes = m.preuso.filter((i) => !items[i.id]).length;
+  const fallas = m.preuso.filter((i) => items[i.id] === 'FALLA');
+  const criticas = fallas.filter((i) => i.critico);
+  const conNA = m.preuso.some((i) => items[i.id] === 'NA');
+  const faltaObs = (fallas.length > 0 || conNA) && !obs.trim();
+  const listo = vehiculoId && !pendientes && !faltaObs;
+  const grupos = [...new Set(m.preuso.map((i) => i.grupo))];
+
+  async function enviar() {
+    const gps = await obtenerGPS();
+    const v = m.vehiculos.find((x) => x.id === vehiculoId);
+    await guardar('preusos', {
+      id: uuid(), formato: 'SST-F-005 (simulado)', vehiculoId, placa: v.placa,
+      conductorId: t.id, conductor: t.nombre, hora: ahora(), items, observaciones: obs.trim(),
+      resultado: criticas.length ? 'NO_APTO' : 'APTO', fallasCriticas: criticas.map((i) => i.texto), gps,
+    });
+    setItems({});
+    setObs('');
+    setVehiculo('');
+    sincronizar();
+    alert(criticas.length ? 'Pre-uso enviado: vehículo NO APTO. Comunícalo de inmediato al supervisor.' : 'Pre-uso enviado: vehículo APTO.');
+  }
+
+  return (
+    <section>
+      <h2>Pre-uso del vehículo</h2>
+      <p>Formato SST-F-005 (simulado para pruebas)</p>
+      <select value={vehiculoId} onChange={(e) => setVehiculo(e.target.value)}>
+        <option value="">Vehículo…</option>
+        {m.vehiculos.map((v) => <option key={v.id} value={v.id}>{v.placa}</option>)}
+      </select>
+
+      {grupos.map((g) => (
+        <div key={g}>
+          <h3>{g}</h3>
+          {m.preuso.filter((i) => i.grupo === g).map((i) => (
+            <div key={i.id} className="control">
+              <p>{i.texto}{i.critico && <strong> · crítico</strong>}</p>
+              {[['OK', 'OK'], ['FALLA', 'Falla'], ['NA', 'N/A']].map(([v, l]) => (
+                <button key={v} className={items[i.id] === v ? 'sel' : ''} onClick={() => setItems((s) => ({ ...s, [i.id]: v }))}>{l}</button>
+              ))}
+            </div>
+          ))}
+        </div>
+      ))}
+
+      <textarea
+        placeholder="Observaciones (obligatorias si hay fallas o N/A)"
+        value={obs}
+        onChange={(e) => setObs(e.target.value)}
+        rows={3}
+        style={{ width: '100%', fontSize: 16 }}
+      />
+      {criticas.length > 0 && (
+        <p className="bloqueo">Falla en ítem crítico: el vehículo quedará NO APTO y la salida se bloqueará.</p>
+      )}
+      {pendientes > 0 && <p>Faltan {pendientes} ítems.</p>}
+      {faltaObs && <p className="bloqueo">Escribe una observación sobre las fallas o N/A.</p>}
+      <button className="primario" disabled={!listo} onClick={enviar}>Enviar pre-uso</button>
+
+      <h3>Mis pre-usos recientes</h3>
+      <ul>
+        {recientes.slice(0, 5).map((p) => (
+          <li key={p.id}>{fmt(p.hora)} · {p.placa} · {p.resultado === 'APTO' ? 'APTO' : 'NO APTO'}</li>
+        ))}
+      </ul>
     </section>
   );
 }
