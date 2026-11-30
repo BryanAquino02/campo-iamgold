@@ -76,4 +76,3 @@ app.get('/api/base', requiere('consultor', 'ingsst', 'consulta'), async (_, res)
 });
 
 export default app;
-export default app;
