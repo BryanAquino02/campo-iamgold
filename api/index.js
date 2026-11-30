@@ -18,6 +18,7 @@ const PERMISOS_SYNC = {
   reportes: ['supervisor'],
   preusos: ['supervisor', 'trabajador'],
   novedades: ['supervisor', 'trabajador'],
+  acciones: ['supervisor', 'ingsst'],
 };
 
 const requiere = (...roles) => (req, res, next) => {
@@ -54,6 +55,9 @@ app.put('/api/sync/:tabla/:id', requiere(), async (req, res) => {
   if (duenio !== null && duenio !== req.usuario.trabajadorId)
     return res.status(403).json({ error: 'Solo puedes registrar reportes a tu nombre' });
 
+  if (tabla === 'acciones' && req.body.tipo === 'CERRADA' && req.usuario.rol !== 'ingsst')
+    return res.status(403).json({ error: 'Solo el Ing. SST cierra acciones' });
+
   const datos = JSON.stringify({ ...req.body, registradoPor: req.usuario.id });
   if (tabla === 'salidas') {
     await sql`insert into registros (id, tabla, datos) values (${id}, ${tabla}, ${datos}::jsonb)
@@ -76,7 +80,7 @@ app.get('/api/preusos', requiere('supervisor'), async (_, res) => {
 const LECTORES = ['supervisor', 'consultor', 'ingsst', 'consulta'];
 
 app.get('/api/novedades', requiere(...LECTORES), async (_, res) => {
-  const filas = await sql`select datos - 'foto' as datos, (datos ? 'foto') as tiene_foto from registros
+  const filas = await sql`select datos - 'foto' as datos, ((datos->>'foto') is not null) as tiene_foto from registros
                           where tabla = 'novedades' and hora_servidor > now() - interval '24 hours'`;
   res.json(filas.map((f) => ({ ...f.datos, tieneFoto: f.tiene_foto })));
 });
@@ -120,5 +124,20 @@ app.get('/api/mis-salidas', requiere('supervisor'), async (req, res) => {
   const reportes = todos.map((f) => f.datos).filter((r) => ids.has(r.salidaId));
   res.json({ salidas, reportes });
 });
+
+// Acciones correctivas (Parte B): cada cambio es un registro nuevo, nada se edita ni se borra
+const LECTORES_ACC = ['supervisor', 'consultor', 'ingsst', 'consulta'];
+
+app.get('/api/acciones', requiere(...LECTORES_ACC), async (_, res) => {
+  const filas = await sql`select datos - 'foto' as datos, ((datos->>'foto') is not null) as tiene_foto from registros
+                          where tabla = 'acciones' order by hora_servidor desc limit 1000`;
+  res.json(filas.map((f) => ({ ...f.datos, tieneFoto: f.tiene_foto })));
+});
+
+app.get('/api/acciones/:id/foto', requiere(...LECTORES_ACC), async (req, res) => {
+  const [f] = await sql`select datos->>'foto' as foto from registros where id = ${req.params.id} and tabla = 'acciones'`;
+  res.json({ foto: f?.foto ?? null });
+});
+
 
 export default app;

@@ -70,6 +70,7 @@ export default function App() {
       {actual === 'estado' && <MiEstado usuario={usuario} />}
       {actual === 'campo' && <Campo />}
       {actual === 'base' && <Base usuario={usuario} />}
+      {actual === 'acciones' && <Acciones usuario={usuario} />}
       {actual === 'preuso' && <PreUso usuario={usuario} />}
       {actual === 'reportar' && <Reportar usuario={usuario} />}
     </main>
@@ -207,6 +208,8 @@ function NuevaSalida({ m }) {
   const [ruta, setRuta] = useState('');
   const [retorno, setRetorno] = useState('');
   const [resp, setResp] = useState({});
+  const [borradorId] = useState(() => uuid());
+  const [nc, setNc] = useState({});
 
   // Trae los pre-usos del servidor cada 10 s mientras haya señal
   useEffect(() => {
@@ -229,13 +232,33 @@ function NuevaSalida({ m }) {
   const b = bloqueos({ m, equipo, conductorId, vehiculoId, resp, preuso });
   if (!ruta.trim()) b.push('Indica la ruta');
   if (!retorno) b.push('Indica la hora prevista de retorno');
+  for (const [cid, v] of Object.entries(nc)) {
+    if (v.critico && !v.evidencia) b.push(`Registra la acción y su evidencia: ${m.controles.find((x) => x.id === cid)?.texto}`);
+  }
 
-  const marcar = (id, cambios) => setResp((r) => ({ ...r, [id]: { ...r[id], ...cambios } }));
+  const marcar = (id, cambios) => {
+    if (cambios.valor && resp[id]?.valor === cambios.valor) return;
+    setResp((r) => ({ ...r, [id]: { ...r[id], ...cambios } }));
+    if (!cambios.valor) return;
+    const ctrl = m.controles.find((x) => x.id === id);
+    if (cambios.valor === 'NO_CONFORMA') {
+      // El resultado original se guarda al instante: no se pierde aunque luego se corrija
+      const respuestaId = uuid();
+      guardar('respuestas', { id: respuestaId, salidaId: borradorId, controlId: id, valor: 'NO_CONFORMA', hora: ahora() }).then(sincronizar);
+      setNc((s) => ({ ...s, [id]: { respuestaId, critico: !!ctrl?.critico, accionId: null, evidencia: false } }));
+    } else if (cambios.valor === 'CONFORMA' && nc[id]?.critico && nc[id]?.evidencia) {
+      // Nueva verificación tras corregir: queda enlazada al resultado original
+      guardar('respuestas', {
+        id: uuid(), salidaId: borradorId, controlId: id, valor: 'CONFORMA', tipo: 'REVERIFICACION',
+        reverificaA: nc[id].respuestaId, accionId: nc[id].accionId, hora: ahora(),
+      }).then(sincronizar);
+    }
+  };
   const toggle = (id) => setEquipo((e) => (e.includes(id) ? e.filter((x) => x !== id) : [...e, id]));
 
   async function iniciar() {
     const gps = await obtenerGPS();
-    const salidaId = uuid();
+    const salidaId = borradorId;
     for (const c of m.controles) {
       await guardar('respuestas', { id: uuid(), salidaId, controlId: c.id, ...resp[c.id], hora: ahora(), gps });
     }
@@ -286,6 +309,16 @@ function NuevaSalida({ m }) {
               {[['CONFORMA', 'Conforma'], ['NO_CONFORMA', 'No conforma'], ['NA', 'N/A']].map(([v, l]) => (
                 <button key={v} className={resp[c.id]?.valor === v ? 'sel' : ''} onClick={() => marcar(c.id, { valor: v })}>{l}</button>
               ))}
+              {nc[c.id] && (
+                <AccionControl
+                  m={m} c={c} item={nc[c.id]} valor={resp[c.id]?.valor} salidaId={borradorId}
+                  onCambio={(patch) => {
+                    setNc((s) => ({ ...s, [c.id]: { ...s[c.id], ...patch } }));
+                    // Registrar la evidencia no levanta el bloqueo: hay que volver a verificar el control
+                    if (patch.evidencia && nc[c.id]?.critico) setResp((r) => { const { [c.id]: _quitado, ...resto } = r; return resto; });
+                  }}
+                />
+              )}
               {resp[c.id]?.valor === 'NA' && (
                 <input placeholder="Motivo del N/A" value={resp[c.id].motivo || ''} onChange={(e) => marcar(c.id, { motivo: e.target.value })} />
               )}
@@ -648,6 +681,203 @@ function Reportar({ usuario }) {
           </li>
         ))}
       </ul>
+    </section>
+  );
+}
+
+function AccionControl({ m, c, item, valor, salidaId, onCambio }) {
+  const [accion, setAccion] = useState('');
+  const [quien, setQuien] = useState('');
+  const [otro, setOtro] = useState('');
+  const [plazo, setPlazo] = useState(() => new Date(Date.now() + 7 * 864e5).toISOString().slice(0, 10));
+  const [nota, setNota] = useState('');
+  const [foto, setFoto] = useState(null);
+  const [ocupado, setOcupado] = useState(false);
+  const responsable = quien === '__otro' ? otro.trim() : quien;
+
+  if (item.critico) {
+    if (item.evidencia && valor === 'CONFORMA')
+      return <p className="ok">Verificado de nuevo. El resultado original queda en el historial.</p>;
+    if (item.evidencia)
+      return <p className="ok">Acción y evidencia registradas. Corrige y verifica de nuevo este control.</p>;
+  } else {
+    if (valor !== 'NO_CONFORMA') return null;
+    if (item.accionId) return <p className="ok">Acción registrada. El seguimiento queda en Acciones.</p>;
+  }
+
+  async function crear() {
+    setOcupado(true);
+    const accionId = uuid();
+    await guardar('acciones', {
+      id: uuid(), accionId, tipo: 'CREADA', salidaId, controlId: c.id, controlTexto: c.texto, formulario: c.formulario,
+      critico: !!item.critico, accion: accion.trim(), responsable,
+      plazo: item.critico ? 'Antes de iniciar la salida' : plazo, respuestaId: item.respuestaId, hora: ahora(),
+    });
+    setOcupado(false);
+    sincronizar();
+    onCambio({ accionId });
+  }
+
+  async function registrarEvidencia() {
+    setOcupado(true);
+    await guardar('acciones', {
+      id: uuid(), accionId: item.accionId, tipo: 'EVIDENCIA', salidaId, controlId: c.id,
+      nota: nota.trim(), foto, hora: ahora(),
+    });
+    setOcupado(false);
+    sincronizar();
+    onCambio({ evidencia: true });
+  }
+
+  async function elegirFoto(e) {
+    const f = e.target.files?.[0];
+    if (f) setFoto(await comprimirFoto(f).catch(() => null));
+  }
+
+  if (item.critico && item.accionId)
+    return (
+      <div className="control">
+        <p className="bloqueo"><strong>Registrar evidencia de la corrección.</strong> Después hay que verificar de nuevo el control.</p>
+        <textarea
+          placeholder="¿Qué se corrigió y cómo se comprobó?"
+          value={nota}
+          onChange={(e) => setNota(e.target.value)}
+          rows={3}
+          style={{ width: '100%', fontSize: 16 }}
+        />
+        <input type="file" accept="image/*" capture="environment" onChange={elegirFoto} />
+        {foto && <div><img src={foto} alt="Vista previa" style={{ maxWidth: 160 }} /> <button onClick={() => setFoto(null)}>Quitar</button></div>}
+        <button className="primario" disabled={!nota.trim() || ocupado} onClick={registrarEvidencia}>Registrar evidencia</button>
+      </div>
+    );
+
+  return (
+    <div className="control">
+      <p className="bloqueo">
+        <strong>{item.critico ? 'Control crítico no conforme: la salida queda bloqueada.' : 'Control no conforme.'}</strong>{' '}
+        Parte B: acción correctiva{item.critico ? '' : ' (opcional)'}
+      </p>
+      <input placeholder="Acción (qué se hará)" value={accion} onChange={(e) => setAccion(e.target.value)} />
+      <select value={quien} onChange={(e) => setQuien(e.target.value)}>
+        <option value="">Responsable…</option>
+        {m.trabajadores.map((t) => <option key={t.id} value={t.nombre}>{t.nombre}</option>)}
+        <option value="__otro">Otro…</option>
+      </select>
+      {quien === '__otro' && <input placeholder="Nombre del responsable" value={otro} onChange={(e) => setOtro(e.target.value)} />}
+      {item.critico
+        ? <p>Plazo: antes de iniciar la salida</p>
+        : <label>Plazo <input type="date" value={plazo} onChange={(e) => setPlazo(e.target.value)} /></label>}
+      <button disabled={!accion.trim() || !responsable || ocupado} onClick={crear}>Registrar acción</button>
+    </div>
+  );
+}
+
+const estadoDe = (a) => (a.cierre ? 'Cerrada' : a.evidencia ? 'Con evidencia' : 'Abierta');
+const alertaDe = (a) => {
+  if (a.cierre || !/^\d{4}-\d{2}-\d{2}$/.test(a.creada.plazo)) return '';
+  const d = diasHasta(a.creada.plazo);
+  return d < 0 ? 'Vencida' : d <= 2 ? `Vence en ${d} día(s)` : '';
+};
+
+function Acciones({ usuario }) {
+  const [eventos, setEventos] = useState(null);
+  const [error, setError] = useState('');
+  const [fotos, setFotos] = useState({});
+  const puedeCerrar = usuario.rol === 'ingsst';
+
+  const cargar = () =>
+    api('/api/acciones')
+      .then((r) => { if (!r.ok) throw new Error(`El servidor respondió ${r.status}`); return r.json(); })
+      .then((l) => { setEventos(l); setError(''); })
+      .catch((e) => setError(navigator.onLine ? e.message : 'Las acciones necesitan conexión.'));
+
+  useEffect(() => {
+    cargar();
+    const i = setInterval(cargar, 30000);
+    return () => clearInterval(i);
+  }, []);
+
+  if (error) return <p className="bloqueo">{error}</p>;
+  if (!eventos) return <p>Cargando…</p>;
+
+  // El estado de cada acción sale de sus eventos: nada se edita, cada cambio es un registro nuevo
+  const mapa = {};
+  for (const e of [...eventos].sort((a, b) => a.hora.localeCompare(b.hora))) {
+    const a = (mapa[e.accionId] ??= { id: e.accionId });
+    if (e.tipo === 'CREADA') a.creada = e;
+    if (e.tipo === 'EVIDENCIA') a.evidencia = e;
+    if (e.tipo === 'CERRADA') a.cierre = e;
+  }
+  const orden = { Abierta: 0, 'Con evidencia': 1, Cerrada: 2 };
+  const lista = Object.values(mapa)
+    .filter((a) => a.creada)
+    .sort((x, y) => orden[estadoDe(x)] - orden[estadoDe(y)] || String(x.creada.plazo).localeCompare(String(y.creada.plazo)));
+  const abiertas = lista.filter((a) => !a.cierre).length;
+
+  async function verFoto(id) {
+    try {
+      const r = await api(`/api/acciones/${id}/foto`);
+      const { foto } = await r.json();
+      setFotos((f) => ({ ...f, [id]: foto }));
+    } catch {
+      alert('No se pudo cargar la foto: se necesita señal.');
+    }
+  }
+
+  async function cerrar(a) {
+    const nota = prompt('Nota de cierre (qué se verificó)');
+    if (!nota?.trim()) return;
+    await guardar('acciones', { id: uuid(), accionId: a.id, tipo: 'CERRADA', nota: nota.trim(), hora: ahora() });
+    await sincronizar();
+    cargar();
+  }
+
+  function exportar() {
+    const filas = [
+      ['Acción', 'Control', 'Formulario', 'Responsable', 'Plazo', 'Estado', 'Creada', 'Evidencia', 'Cerrada', 'Nota de cierre'],
+      ...lista.map((a) => [
+        a.creada.accion, a.creada.controlTexto, a.creada.formulario, a.creada.responsable, a.creada.plazo, estadoDe(a),
+        fmt(a.creada.hora), a.evidencia?.nota ?? '', a.cierre ? fmt(a.cierre.hora) : '', a.cierre?.nota ?? '',
+      ]),
+    ];
+    const csv = filas.map((f) => f.map((x) => `"${String(x ?? '').replace(/"/g, '""')}"`).join(',')).join('\r\n');
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(new Blob(['\ufeff' + csv], { type: 'text/csv;charset=utf-8' }));
+    link.download = 'acciones-correctivas.csv';
+    link.click();
+  }
+
+  return (
+    <section>
+      <h2>Acciones correctivas</h2>
+      <p>Este registro sirve para prevenir, no para culpar a nadie. {abiertas} abiertas de {lista.length}.</p>
+      <button onClick={exportar} disabled={!lista.length}>Exportar a CSV (Excel)</button>
+      {!lista.length && <p>Todavía no hay acciones.</p>}
+      <table>
+        <thead>
+          <tr><th>Acción</th><th>Responsable</th><th>Plazo</th><th>Estado</th><th></th></tr>
+        </thead>
+        <tbody>
+          {lista.map((a) => (
+            <tr key={a.id} className={alertaDe(a) === 'Vencida' ? 'fila-alerta' : ''}>
+              <td>
+                {a.creada.accion}
+                <br /><small>{a.creada.formulario}: {a.creada.controlTexto}</small>
+                {a.evidencia?.nota && <><br /><small>Evidencia: {a.evidencia.nota}</small></>}
+                {a.cierre?.nota && <><br /><small>Cierre: {a.cierre.nota}</small></>}
+                {fotos[a.evidencia?.id] && <div><img src={fotos[a.evidencia.id]} alt="Evidencia" style={{ maxWidth: 160 }} /></div>}
+              </td>
+              <td>{a.creada.responsable}</td>
+              <td>{a.creada.plazo}</td>
+              <td>{estadoDe(a)}{alertaDe(a) && <><br /><strong>{alertaDe(a)}</strong></>}</td>
+              <td>
+                {a.evidencia?.tieneFoto && !fotos[a.evidencia.id] && <button onClick={() => verFoto(a.evidencia.id)}>Ver foto</button>}
+                {puedeCerrar && !a.cierre && <button onClick={() => cerrar(a)}>Cerrar</button>}
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
     </section>
   );
 }

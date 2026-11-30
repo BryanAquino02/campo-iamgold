@@ -1,7 +1,8 @@
 import Dexie from 'dexie';
 
 export const db = new Dexie('sst_campo');
-db.version(3).stores({
+db.version(4).stores({
+  acciones: 'id, accionId, salidaId',
   maestros: 'k',
   salidas: 'id, estado',
   respuestas: 'id, salidaId',
