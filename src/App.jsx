@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
-import { db, guardar, uuid, ahora, sincronizar } from './db';
-import { bloqueos } from './reglas';
+import { db, guardar, uuid, ahora, sincronizar, api, leerSesion, guardarSesion, borrarSesion, descargarMaestros } from './db';
+import { bloqueos, faltasTrabajador, diasHasta } from './reglas';
+import { VISTAS, ETIQUETAS, puede } from './permisos';
 
 const H3 = 3 * 3600e3;
 const fmt = (iso) => (iso ? new Date(iso).toLocaleString('es-PE', { dateStyle: 'short', timeStyle: 'short' }) : '—');
@@ -35,16 +36,76 @@ function descargarICS(salida) {
 }
 
 export default function App() {
-  const [vista, setVista] = useState('campo');
+  const [sesion, setSesion] = useState(leerSesion);
+  const [vista, setVista] = useState(null);
+
+  if (!sesion) return <Login onLogin={setSesion} />;
+
+  const { usuario } = sesion;
+  const vistas = VISTAS[usuario.rol] || [];
+  const actual = vistas.includes(vista) ? vista : vistas[0];
+
+  async function salir() {
+    const pendientes = await db.outbox.count();
+    if (pendientes) {
+      alert(`Hay ${pendientes} registros sin sincronizar. Conéctate y espera a que se envíen antes de cerrar sesión.`);
+      return;
+    }
+    await db.maestros.clear();
+    borrarSesion();
+    setSesion(null);
+  }
+
   return (
     <main>
       <nav>
-        <button onClick={() => setVista('campo')} disabled={vista === 'campo'}>Campo</button>
-        <button onClick={() => setVista('base')} disabled={vista === 'base'}>Base</button>
+        {vistas.map((v) => (
+          <button key={v} onClick={() => setVista(v)} disabled={v === actual}>{ETIQUETAS[v]}</button>
+        ))}
         <SyncBadge />
       </nav>
-      {vista === 'campo' ? <Campo /> : <Base />}
+      <p>
+        {usuario.nombre} · {ETIQUETAS[usuario.rol]} <button onClick={salir}>Cerrar sesión</button>
+      </p>
+      {actual === 'estado' && <MiEstado usuario={usuario} />}
+      {actual === 'campo' && <Campo />}
+      {actual === 'base' && <Base usuario={usuario} />}
     </main>
+  );
+}
+
+function Login({ onLogin }) {
+  const [dni, setDni] = useState('');
+  const [pin, setPin] = useState('');
+  const [error, setError] = useState('');
+
+  async function entrar(e) {
+    e.preventDefault();
+    setError('');
+    try {
+      const r = await fetch('/api/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ dni, pin }),
+      });
+      if (!r.ok) throw new Error(r.status === 401 ? 'DNI o PIN incorrecto' : `Error ${r.status}`);
+      const s = await r.json();
+      guardarSesion(s);
+      onLogin(s);
+      sincronizar();
+    } catch (err) {
+      setError(navigator.onLine ? err.message : 'Para iniciar sesión se necesita señal. Luego la sesión funciona sin conexión.');
+    }
+  }
+
+  return (
+    <form onSubmit={entrar}>
+      <h2>Ingresar</h2>
+      <input placeholder="DNI" inputMode="numeric" value={dni} onChange={(e) => setDni(e.target.value)} />
+      <input placeholder="PIN" type="password" inputMode="numeric" value={pin} onChange={(e) => setPin(e.target.value)} />
+      <button className="primario">Entrar</button>
+      {error && <p className="bloqueo">{error}</p>}
+    </form>
   );
 }
 
@@ -65,16 +126,52 @@ function SyncBadge() {
   );
 }
 
+function MiEstado({ usuario }) {
+  const maestros = useLiveQuery(() => db.maestros.get('m'), []);
+  useEffect(() => { descargarMaestros().catch(() => {}); }, []); // sin señal usa lo guardado
+
+  const t = maestros?.data.trabajadores.find((x) => x.id === usuario.trabajadorId);
+  if (!t) return <p>{maestros ? 'Tu usuario no tiene una ficha de trabajador asociada.' : 'Conéctate una vez para descargar tu ficha.'}</p>;
+
+  const faltas = faltasTrabajador(t, !!t.licenciaMTC);
+  const requisitos = [
+    ['SCTR', t.sctr], ['Aptitud médica', t.aptitud], ['Inducción', t.induccion],
+    ['Licencia MTC', t.licenciaMTC], ['Licencia Interna', t.licenciaInterna], ['Primeros auxilios y RCP', t.primerosAuxilios],
+  ].filter(([, f]) => f);
+
+  return (
+    <section>
+      <h2>{t.nombre}</h2>
+      <p className={faltas.length ? 'reloj alerta' : 'reloj ok'}>{faltas.length ? 'NO HABILITADO' : 'HABILITADO'}</p>
+      {faltas.length > 0 && <p className="bloqueo">Falta o vencido: {faltas.join(', ')}</p>}
+      <table>
+        <thead><tr><th>Requisito</th><th>Vence</th><th>Estado</th></tr></thead>
+        <tbody>
+          {requisitos.map(([nombre, f]) => {
+            const dias = diasHasta(f);
+            return (
+              <tr key={nombre} className={dias < 0 ? 'fila-alerta' : ''}>
+                <td>{nombre}</td>
+                <td>{f}</td>
+                <td>{dias < 0 ? 'Vencido' : dias <= 30 ? `Vence en ${dias} días` : 'Vigente'}</td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    </section>
+  );
+}
+
 function Campo() {
   const maestros = useLiveQuery(() => db.maestros.get('m'), []);
   const activa = useLiveQuery(() => db.salidas.where('estado').equals('EN_CAMPO').first(), []);
 
   async function descargar() {
     try {
-      const data = await (await fetch('/api/maestros')).json();
-      await db.maestros.put({ k: 'm', data, fecha: ahora() });
-    } catch {
-      alert('Sin conexión: preparar la salida necesita señal.');
+      await descargarMaestros();
+    } catch (e) {
+      alert(navigator.onLine ? `No se pudo descargar: ${e.message}` : 'Sin conexión: preparar la salida necesita señal.');
     }
   }
 
@@ -222,9 +319,16 @@ function EnCampo({ salida, m }) {
   );
 }
 
-function Base() {
+function Base({ usuario }) {
   const [lista, setLista] = useState(null);
-  const cargar = () => fetch('/api/base').then((r) => r.json()).then(setLista).catch(() => setLista(null));
+  const [error, setError] = useState('');
+  const puedeMarcar = puede(usuario.rol, 'marcarReporte');
+
+  const cargar = () =>
+    api('/api/base')
+      .then((r) => { if (!r.ok) throw new Error(`El servidor respondió ${r.status}`); return r.json(); })
+      .then((l) => { setLista(l); setError(''); })
+      .catch((e) => setError(navigator.onLine ? e.message : 'El panel de base necesita conexión.'));
 
   useEffect(() => {
     cargar();
@@ -235,15 +339,12 @@ function Base() {
   async function recibido(salidaId) {
     const medio = prompt('Medio por el que llegó el reporte (Radio, Satelital, Celular)', 'Radio');
     if (!medio) return;
-    await fetch('/api/base/reporte', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ salidaId, medio }),
-    });
+    await api('/api/base/reporte', { method: 'POST', body: JSON.stringify({ salidaId, medio }) });
     cargar();
   }
 
-  if (!lista) return <p>El panel de base necesita conexión.</p>;
+  if (error) return <p className="bloqueo">{error}</p>;
+  if (!lista) return <p>Cargando…</p>;
   const activas = lista.filter((s) => s.estado === 'EN_CAMPO');
 
   return (
@@ -252,7 +353,7 @@ function Base() {
       {!activas.length && <p>No hay salidas activas.</p>}
       <table>
         <thead>
-          <tr><th>Ruta</th><th>Conductor</th><th>Último contacto</th><th>Estado</th><th></th></tr>
+          <tr><th>Ruta</th><th>Conductor</th><th>Último contacto</th><th>Estado</th>{puedeMarcar && <th></th>}</tr>
         </thead>
         <tbody>
           {activas.map((s) => (
@@ -261,7 +362,7 @@ function Base() {
               <td>{s.conductor}</td>
               <td>{fmt(s.ultimoReporte)}</td>
               <td>{s.vencido ? 'Sin reporte: activar protocolo' : 'En plazo'}</td>
-              <td><button onClick={() => recibido(s.id)}>Reporte recibido</button></td>
+              {puedeMarcar && <td><button onClick={() => recibido(s.id)}>Reporte recibido</button></td>}
             </tr>
           ))}
         </tbody>
