@@ -1,0 +1,6 @@
+node_modules
+dist
+datos.json
+.env
+.env.local
+.vercel

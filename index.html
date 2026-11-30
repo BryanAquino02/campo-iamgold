@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <link rel="icon" href="/icon.svg" />
+  <title>SST Campo</title>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 0 auto; padding: 12px; max-width: 720px; }
+    nav { display: flex; gap: 8px; align-items: center; margin-bottom: 12px; }
+    .badge { margin-left: auto; font-size: 13px; }
+    button, select, input { font-size: 16px; padding: 10px; margin: 4px 4px 4px 0; }
+    .fila { display: block; padding: 6px 0; }
+    .control { border-bottom: 1px solid #ddd; padding: 8px 0; }
+    .control p { margin: 0 0 4px; }
+    .sel { background: #1f2937; color: #fff; }
+    .primario { background: #0f766e; color: #fff; border: 0; width: 100%; }
+    .primario:disabled { background: #9ca3af; }
+    .bloqueo { color: #b91c1c; }
+    .ok { color: #0f766e; }
+    .reloj { font-size: 24px; margin: 12px 0; }
+    .alerta { color: #b91c1c; font-weight: bold; }
+    .fila-alerta { background: #fee2e2; }
+    table { width: 100%; border-collapse: collapse; }
+    td, th { border-bottom: 1px solid #ddd; padding: 6px; text-align: left; }
+  </style>
+</head>
+<body>
+  <div id="root"></div>
+  <script type="module" src="/src/main.jsx"></script>
+</body>
+</html>
