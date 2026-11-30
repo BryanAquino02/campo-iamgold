@@ -14,7 +14,7 @@ export function faltasTrabajador(t, conduce) {
   return f;
 }
 
-export function bloqueos({ m, equipo, conductorId, vehiculoId, resp }) {
+export function bloqueos({ m, equipo, conductorId, vehiculoId, resp, preuso }) {
   const b = [];
   const miembros = m.trabajadores.filter((t) => equipo.includes(t.id));
 
@@ -25,6 +25,11 @@ export function bloqueos({ m, equipo, conductorId, vehiculoId, resp }) {
   const vehiculo = m.vehiculos.find((v) => v.id === vehiculoId);
   if (!vehiculo) b.push('Selecciona el vehículo');
   else if (!vigente(vehiculo.soat)) b.push(`Vehículo ${vehiculo.placa}: SOAT vencido`);
+
+  if (vehiculo && conductorId) {
+    if (!preuso) b.push('Pre-uso del vehículo: esperando al conductor');
+    else if (preuso.resultado !== 'APTO') b.push(`Pre-uso NO APTO: ${preuso.fallasCriticas.join(', ')}`);
+  }
 
   for (const t of miembros) {
     const f = faltasTrabajador(t, t.id === conductorId);
