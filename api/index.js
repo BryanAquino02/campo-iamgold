@@ -1,7 +1,7 @@
 import express from 'express';
 import { neon } from '@neondatabase/serverless';
 import { randomUUID } from 'node:crypto';
-import { maestros } from './maestros.js';
+import { maestros } from '../lib/maestros.js';
 
 const sql = neon(process.env.DATABASE_URL);
 const app = express();
