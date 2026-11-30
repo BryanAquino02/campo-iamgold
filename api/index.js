@@ -37,7 +37,7 @@ app.get('/api/maestros', requiere(), (req, res) => {
   res.json({ ...maestros, trabajadores: maestros.trabajadores.filter((t) => t.id === trabajadorId), vehiculos: [] });
 });
 
-app.put('/api/sync/:tabla/:id', requiere('supervisor', 'ingsst'), async (req, res) => {
+app.put('/api/sync/:tabla/:id', requiere('supervisor'), async (req, res) => {
   const { tabla, id } = req.params;
   if (!TABLAS.includes(tabla)) return res.status(400).json({ error: 'tabla desconocida' });
   const datos = JSON.stringify({ ...req.body, registradoPor: req.usuario.id });
