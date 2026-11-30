@@ -361,7 +361,7 @@ function EnCampo({ salida, m }) {
       <ul>
         {reportes.map((r) => <li key={r.id}>{fmt(r.hora)} · {r.medio} · {r.contacto ? 'Contacto OK' : 'Sin contacto'}</li>)}
       </ul>
-      <h3>Último "estoy bien" por persona</h3>
+      <h3>Último contacto por persona</h3>
       <ul>
         {salida.equipo.map((id) => {
           const nombre = m?.trabajadores.find((t) => t.id === id)?.nombre ?? id;
@@ -594,7 +594,7 @@ function Reportar({ usuario }) {
     const gps = await obtenerGPS();
     await guardar('novedades', {
       id: uuid(), trabajadorId: usuario.trabajadorId, trabajador: usuario.nombre,
-      tipo: 'BIEN', tipoEtiqueta: 'Estoy bien (contacto OK)', urgente: false, descripcion: '', foto: null, hora: ahora(), gps,
+      tipo: 'BIEN', tipoEtiqueta: 'Reportar contacto', urgente: false, descripcion: '', foto: null, hora: ahora(), gps,
     });
     setEnviando(false);
     sincronizar();
@@ -615,8 +615,8 @@ function Reportar({ usuario }) {
     <section>
       <h2>Reportar al supervisor</h2>
       <p className="alerta">Si hay peligro inmediato, comunícate por radio o teléfono. La app deja el registro, pero no reemplaza la llamada.</p>
-      <button className="primario" disabled={enviando} onClick={enviarBien}>✅ Estoy bien (contacto OK)</button>
-      <p>Para avisar de un problema, elige una opción:</p>
+      <button className="primario" disabled={enviando} onClick={enviarBien}>✅ Reportar contacto</button>
+      <p>Reportar un problema:</p>
       {TIPOS.map(([v, l]) => (
         <button key={v} className={tipo === v ? 'sel' : ''} onClick={() => setTipo(v)}>{l}</button>
       ))}
