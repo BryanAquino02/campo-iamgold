@@ -43,6 +43,12 @@ export async function descargarMaestros() {
   await db.maestros.put({ k: 'm', data: await r.json(), fecha: ahora() });
 }
 
+export async function descargarPreusos() {
+  const r = await api('/api/preusos');
+  if (!r.ok) throw new Error(`El servidor respondió ${r.status}`);
+  await db.preusos.bulkPut(await r.json());
+}
+
 // ---------- Guardado local + cola de envío ----------
 export async function guardar(tabla, registro) {
   await db.transaction('rw', db.table(tabla), db.outbox, async () => {
