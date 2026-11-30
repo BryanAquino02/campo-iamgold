@@ -1,11 +1,12 @@
 import Dexie from 'dexie';
 
 export const db = new Dexie('sst_campo');
-db.version(1).stores({
+db.version(2).stores({
   maestros: 'k',
   salidas: 'id, estado',
   respuestas: 'id, salidaId',
   reportes: 'id, salidaId',
+  preusos: 'id, vehiculoId, conductorId',
   outbox: '++seq',
 });
 
