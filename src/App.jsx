@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
-import { db, guardar, uuid, ahora, sincronizar, api, leerSesion, guardarSesion, borrarSesion, descargarMaestros, descargarPreusos } from './db';
+import { db, guardar, uuid, ahora, sincronizar, api, leerSesion, guardarSesion, borrarSesion, descargarMaestros, descargarPreusos, descargarNovedades } from './db';
 import { bloqueos, faltasTrabajador, diasHasta } from './reglas';
 import { VISTAS, ETIQUETAS, puede } from './permisos';
 
@@ -71,6 +71,7 @@ export default function App() {
       {actual === 'campo' && <Campo />}
       {actual === 'base' && <Base usuario={usuario} />}
       {actual === 'preuso' && <PreUso usuario={usuario} />}
+      {actual === 'reportar' && <Reportar usuario={usuario} />}
     </main>
   );
 }
@@ -303,6 +304,20 @@ function EnCampo({ salida, m }) {
   const ultimoFallido = reportes.length > 0 && !reportes.at(-1).contacto;
   const conductor = m?.trabajadores.find((t) => t.id === salida.conductorId)?.nombre;
 
+  useEffect(() => {
+    const traer = () => descargarNovedades().catch(() => {});
+    traer();
+    const i = setInterval(traer, 10000);
+    return () => clearInterval(i);
+  }, []);
+
+  const novedades = useLiveQuery(async () => {
+    const l = await db.novedades.toArray();
+    return l
+      .filter((n) => salida.equipo.includes(n.trabajadorId) && n.hora >= salida.horaInicio)
+      .sort((a, b) => b.hora.localeCompare(a.hora));
+  }, [salida.id], []);
+
   async function reportar(contacto) {
     const gps = await obtenerGPS();
     await guardar('reportes', { id: uuid(), salidaId: salida.id, hora: ahora(), medio, contacto, origen: 'campo', gps });
@@ -318,6 +333,9 @@ function EnCampo({ salida, m }) {
   return (
     <section>
       <h2>En campo · {salida.ruta}</h2>
+      {novedades.some((n) => n.urgente) && (
+        <p className="alerta">⚠ Hay reportes urgentes del equipo. Revisa abajo y comunícate de inmediato.</p>
+      )}
       <p>Conductor: {conductor} · Retorno previsto: {fmt(salida.retornoPrevisto)}</p>
 
       <div className={restante < 0 ? 'reloj alerta' : 'reloj'}>
@@ -343,6 +361,8 @@ function EnCampo({ salida, m }) {
       <ul>
         {reportes.map((r) => <li key={r.id}>{fmt(r.hora)} · {r.medio} · {r.contacto ? 'Contacto OK' : 'Sin contacto'}</li>)}
       </ul>
+      <h3>Reportes del equipo</h3>
+      <Novedades lista={novedades} />
       <button onClick={cerrar}>Retorno: cerrar salida</button>
     </section>
   );
@@ -481,6 +501,121 @@ function PreUso({ usuario }) {
       <ul>
         {recientes.slice(0, 5).map((p) => (
           <li key={p.id}>{fmt(p.hora)} · {p.placa} · {p.resultado === 'APTO' ? 'APTO' : 'NO APTO'}</li>
+        ))}
+      </ul>
+    </section>
+  );
+}
+
+function Novedades({ lista }) {
+  const [fotos, setFotos] = useState({});
+  async function verFoto(id) {
+    try {
+      const r = await api(`/api/novedades/${id}/foto`);
+      const { foto } = await r.json();
+      setFotos((f) => ({ ...f, [id]: foto }));
+    } catch {
+      alert('No se pudo cargar la foto: se necesita señal.');
+    }
+  }
+  if (!lista.length) return <p>Sin reportes del equipo.</p>;
+  return (
+    <ul>
+      {lista.map((n) => (
+        <li key={n.id} className={n.urgente ? 'alerta' : ''}>
+          {fmt(n.hora)} · <strong>{n.trabajador}</strong> · {n.tipoEtiqueta}
+          {n.descripcion && <> — {n.descripcion}</>}
+          {n.gps && <> · <a href={`https://maps.google.com/?q=${n.gps.lat},${n.gps.lng}`} target="_blank" rel="noreferrer">ubicación</a></>}
+          {n.tieneFoto && !fotos[n.id] && <> <button onClick={() => verFoto(n.id)}>Ver foto</button></>}
+          {fotos[n.id] && <div><img src={fotos[n.id]} alt="Foto del reporte" style={{ maxWidth: '100%' }} /></div>}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+const TIPOS = [
+  ['AYUDA', 'Necesito ayuda (urgente)', true],
+  ['INCIDENTE', 'Incidente o casi accidente', true],
+  ['PELIGRO', 'Peligro en la vía o zona de trabajo', false],
+  ['FALLA', 'Falla del vehículo o equipo', false],
+  ['OTRO', 'Otro', false],
+];
+
+// Reduce la foto antes de guardarla para no llenar el celular ni gastar datos
+function comprimirFoto(file, max = 1024, calidad = 0.6) {
+  return new Promise((res, rej) => {
+    const img = new Image();
+    img.onload = () => {
+      const k = Math.min(1, max / Math.max(img.width, img.height));
+      const c = document.createElement('canvas');
+      c.width = Math.round(img.width * k);
+      c.height = Math.round(img.height * k);
+      c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+      URL.revokeObjectURL(img.src);
+      res(c.toDataURL('image/jpeg', calidad));
+    };
+    img.onerror = rej;
+    img.src = URL.createObjectURL(file);
+  });
+}
+
+function Reportar({ usuario }) {
+  const [tipo, setTipo] = useState('');
+  const [desc, setDesc] = useState('');
+  const [foto, setFoto] = useState(null);
+  const [enviando, setEnviando] = useState(false);
+  const mios = useLiveQuery(
+    () => db.novedades.where('trabajadorId').equals(usuario.trabajadorId ?? '').reverse().sortBy('hora'),
+    [usuario.trabajadorId], [],
+  );
+  const pendientes = useLiveQuery(async () => (await db.outbox.toArray()).map((o) => o.id), [], []);
+
+  if (!usuario.trabajadorId) return <p>Tu usuario no tiene una ficha de trabajador asociada.</p>;
+
+  const def = TIPOS.find((t) => t[0] === tipo);
+  const listo = tipo && (tipo === 'AYUDA' || desc.trim()) && !enviando;
+
+  async function elegirFoto(e) {
+    const f = e.target.files?.[0];
+    if (f) setFoto(await comprimirFoto(f).catch(() => null));
+  }
+
+  async function enviar() {
+    setEnviando(true);
+    const gps = await obtenerGPS();
+    await guardar('novedades', {
+      id: uuid(), trabajadorId: usuario.trabajadorId, trabajador: usuario.nombre,
+      tipo, tipoEtiqueta: def[1], urgente: def[2], descripcion: desc.trim(), foto, hora: ahora(), gps,
+    });
+    setTipo(''); setDesc(''); setFoto(null); setEnviando(false);
+    sincronizar();
+  }
+
+  return (
+    <section>
+      <h2>Reportar al supervisor</h2>
+      <p className="alerta">Si hay peligro inmediato, comunícate por radio o teléfono. La app deja el registro, pero no reemplaza la llamada.</p>
+      {TIPOS.map(([v, l]) => (
+        <button key={v} className={tipo === v ? 'sel' : ''} onClick={() => setTipo(v)}>{l}</button>
+      ))}
+      <textarea
+        placeholder={tipo === 'AYUDA' ? 'Descripción (opcional)' : 'Describe qué pasó y dónde'}
+        value={desc}
+        onChange={(e) => setDesc(e.target.value)}
+        rows={3}
+        style={{ width: '100%', fontSize: 16 }}
+      />
+      <input type="file" accept="image/*" capture="environment" onChange={elegirFoto} />
+      {foto && <div><img src={foto} alt="Vista previa" style={{ maxWidth: 200 }} /> <button onClick={() => setFoto(null)}>Quitar</button></div>}
+      <button className="primario" disabled={!listo} onClick={enviar}>Enviar reporte</button>
+
+      <h3>Mis reportes</h3>
+      <ul>
+        {mios.slice(0, 10).map((n) => (
+          <li key={n.id}>
+            {fmt(n.hora)} · {n.tipoEtiqueta} · {pendientes.includes(n.id) ? 'pendiente de envío (sin señal)' : 'enviado'}
+          </li>
         ))}
       </ul>
     </section>

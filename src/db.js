@@ -1,12 +1,13 @@
 import Dexie from 'dexie';
 
 export const db = new Dexie('sst_campo');
-db.version(2).stores({
+db.version(3).stores({
   maestros: 'k',
   salidas: 'id, estado',
   respuestas: 'id, salidaId',
   reportes: 'id, salidaId',
   preusos: 'id, vehiculoId, conductorId',
+  novedades: 'id, trabajadorId',
   outbox: '++seq',
 });
 
@@ -47,6 +48,12 @@ export async function descargarPreusos() {
   const r = await api('/api/preusos');
   if (!r.ok) throw new Error(`El servidor respondió ${r.status}`);
   await db.preusos.bulkPut(await r.json());
+}
+
+export async function descargarNovedades() {
+  const r = await api('/api/novedades');
+  if (!r.ok) throw new Error(`El servidor respondió ${r.status}`);
+  await db.novedades.bulkPut(await r.json());
 }
 
 // ---------- Guardado local + cola de envío ----------

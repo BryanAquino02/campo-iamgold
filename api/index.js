@@ -9,7 +9,7 @@ let conexion;
 const sql = (strings, ...valores) => (conexion ??= neon(process.env.DATABASE_URL))(strings, ...valores);
 
 const app = express();
-app.use(express.json({ limit: '1mb' }));
+app.use(express.json({ limit: '2mb' }));
 
 // Quién puede registrar en cada tabla
 const PERMISOS_SYNC = {
@@ -17,6 +17,7 @@ const PERMISOS_SYNC = {
   respuestas: ['supervisor'],
   reportes: ['supervisor'],
   preusos: ['supervisor', 'trabajador'],
+  novedades: ['supervisor', 'trabajador'],
 };
 
 const requiere = (...roles) => (req, res, next) => {
@@ -48,8 +49,10 @@ app.put('/api/sync/:tabla/:id', requiere(), async (req, res) => {
   const roles = PERMISOS_SYNC[tabla];
   if (!roles) return res.status(400).json({ error: 'tabla desconocida' });
   if (!roles.includes(req.usuario.rol)) return res.status(403).json({ error: 'Sin permiso' });
-  if (tabla === 'preusos' && req.usuario.rol === 'trabajador' && req.body.conductorId !== req.usuario.trabajadorId)
-    return res.status(403).json({ error: 'Solo puedes registrar pre-usos a tu nombre' });
+
+  const duenio = tabla === 'preusos' ? req.body.conductorId : tabla === 'novedades' ? req.body.trabajadorId : null;
+  if (duenio !== null && duenio !== req.usuario.trabajadorId)
+    return res.status(403).json({ error: 'Solo puedes registrar reportes a tu nombre' });
 
   const datos = JSON.stringify({ ...req.body, registradoPor: req.usuario.id });
   if (tabla === 'salidas') {
@@ -67,6 +70,20 @@ app.get('/api/preusos', requiere('supervisor'), async (_, res) => {
   const filas = await sql`select datos from registros
                           where tabla = 'preusos' and hora_servidor > now() - interval '24 hours'`;
   res.json(filas.map((f) => f.datos));
+});
+
+// Reportes de los trabajadores (la lista no incluye la foto; se pide aparte)
+const LECTORES = ['supervisor', 'consultor', 'ingsst', 'consulta'];
+
+app.get('/api/novedades', requiere(...LECTORES), async (_, res) => {
+  const filas = await sql`select datos - 'foto' as datos, (datos ? 'foto') as tiene_foto from registros
+                          where tabla = 'novedades' and hora_servidor > now() - interval '24 hours'`;
+  res.json(filas.map((f) => ({ ...f.datos, tieneFoto: f.tiene_foto })));
+});
+
+app.get('/api/novedades/:id/foto', requiere(...LECTORES), async (req, res) => {
+  const [f] = await sql`select datos->>'foto' as foto from registros where id = ${req.params.id} and tabla = 'novedades'`;
+  res.json({ foto: f?.foto ?? null });
 });
 
 app.post('/api/base/reporte', requiere('consultor', 'ingsst'), async (req, res) => {
