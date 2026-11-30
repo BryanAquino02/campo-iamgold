@@ -10,9 +10,15 @@ const sql = (strings, ...valores) => (conexion ??= neon(process.env.DATABASE_URL
 
 const app = express();
 app.use(express.json({ limit: '1mb' }));
-const TABLAS = ['salidas', 'respuestas', 'reportes'];
 
-// Exige sesión válida y, si se indican, uno de los roles permitidos
+// Quién puede registrar en cada tabla
+const PERMISOS_SYNC = {
+  salidas: ['supervisor'],
+  respuestas: ['supervisor'],
+  reportes: ['supervisor'],
+  preusos: ['supervisor', 'trabajador'],
+};
+
 const requiere = (...roles) => (req, res, next) => {
   const u = verificar(req.headers.authorization?.replace('Bearer ', ''));
   if (!u) return res.status(401).json({ error: 'Sesión no válida' });
@@ -25,21 +31,26 @@ app.post('/api/login', (req, res) => {
   const { dni, pin } = req.body || {};
   const u = usuarios.find((x) => x.dni === String(dni ?? '').trim());
   if (!u || u.pinHash !== hashPin(String(pin ?? ''))) return res.status(401).json({ error: 'DNI o PIN incorrecto' });
-  const exp = Date.now() + 30 * 864e5; // 30 días: la sesión debe durar en campo sin señal
+  const exp = Date.now() + 30 * 864e5;
   const usuario = { id: u.id, nombre: u.nombre, rol: u.rol, trabajadorId: u.trabajadorId };
   res.json({ token: firmar({ ...usuario, exp }), usuario, exp });
 });
 
-// El trabajador solo recibe su propia ficha
+// El trabajador solo recibe su propia ficha (más vehículos y check list para el pre-uso)
 app.get('/api/maestros', requiere(), (req, res) => {
   const { rol, trabajadorId } = req.usuario;
-  if (['supervisor', 'ingsst'].includes(rol)) return res.json(maestros);
-  res.json({ ...maestros, trabajadores: maestros.trabajadores.filter((t) => t.id === trabajadorId), vehiculos: [] });
+  if (rol === 'supervisor') return res.json(maestros);
+  res.json({ ...maestros, trabajadores: maestros.trabajadores.filter((t) => t.id === trabajadorId) });
 });
 
-app.put('/api/sync/:tabla/:id', requiere('supervisor'), async (req, res) => {
+app.put('/api/sync/:tabla/:id', requiere(), async (req, res) => {
   const { tabla, id } = req.params;
-  if (!TABLAS.includes(tabla)) return res.status(400).json({ error: 'tabla desconocida' });
+  const roles = PERMISOS_SYNC[tabla];
+  if (!roles) return res.status(400).json({ error: 'tabla desconocida' });
+  if (!roles.includes(req.usuario.rol)) return res.status(403).json({ error: 'Sin permiso' });
+  if (tabla === 'preusos' && req.usuario.rol === 'trabajador' && req.body.conductorId !== req.usuario.trabajadorId)
+    return res.status(403).json({ error: 'Solo puedes registrar pre-usos a tu nombre' });
+
   const datos = JSON.stringify({ ...req.body, registradoPor: req.usuario.id });
   if (tabla === 'salidas') {
     await sql`insert into registros (id, tabla, datos) values (${id}, ${tabla}, ${datos}::jsonb)
@@ -49,6 +60,13 @@ app.put('/api/sync/:tabla/:id', requiere('supervisor'), async (req, res) => {
               on conflict (id) do nothing`;
   }
   res.json({ ok: true });
+});
+
+// Pre-usos de las últimas 24 h, para que el supervisor los vea al armar la salida
+app.get('/api/preusos', requiere('supervisor'), async (_, res) => {
+  const filas = await sql`select datos from registros
+                          where tabla = 'preusos' and hora_servidor > now() - interval '24 hours'`;
+  res.json(filas.map((f) => f.datos));
 });
 
 app.post('/api/base/reporte', requiere('consultor', 'ingsst'), async (req, res) => {
