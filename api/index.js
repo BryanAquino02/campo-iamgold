@@ -100,7 +100,7 @@ app.post('/api/base/reporte', requiere('consultor', 'ingsst'), async (req, res) 
   res.json({ ok: true });
 });
 
-app.get('/api/base', requiere('consultor', 'ingsst', 'consulta'), async (_, res) => {
+app.get('/api/base', requiere('consultor', 'ingsst', 'consulta'), async (req, res) => {
   const filas = await sql`select tabla, datos from registros where tabla in ('salidas', 'reportes')`;
   const salidas = filas.filter((f) => f.tabla === 'salidas').map((f) => f.datos);
   const reportes = filas.filter((f) => f.tabla === 'reportes').map((f) => f.datos);
@@ -109,7 +109,7 @@ app.get('/api/base', requiere('consultor', 'ingsst', 'consulta'), async (_, res)
     const contactos = reportes.filter((r) => r.salidaId === s.id && r.contacto).map((r) => r.hora).sort();
     const ultimoReporte = contactos.at(-1) ?? s.horaInicio;
     const vencido = s.estado === 'EN_CAMPO' && ahora > new Date(ultimoReporte).getTime() + 3 * 3600e3;
-    const conductor = maestros.trabajadores.find((t) => t.id === s.conductorId)?.nombre;
+    const conductor = req.usuario.rol === 'consulta' ? '—' : maestros.trabajadores.find((t) => t.id === s.conductorId)?.nombre;
     return { ...s, conductor, ultimoReporte, vencido };
   }));
 });
@@ -137,6 +137,80 @@ app.get('/api/acciones', requiere(...LECTORES_ACC), async (_, res) => {
 app.get('/api/acciones/:id/foto', requiere(...LECTORES_ACC), async (req, res) => {
   const [f] = await sql`select datos->>'foto' as foto from registros where id = ${req.params.id} and tabla = 'acciones'`;
   res.json({ foto: f?.foto ?? null });
+});
+
+
+// Detalle de una salida para revisión (Consultor SST, Ing. SST y Consulta)
+const vigenteHoy = (f) => !!f && f >= new Date().toISOString().slice(0, 10);
+function faltasDe(t, conduce) {
+  const f = [];
+  if (!vigenteHoy(t.sctr)) f.push('SCTR');
+  if (!vigenteHoy(t.aptitud)) f.push('Aptitud médica');
+  if (!vigenteHoy(t.induccion)) f.push('Inducción');
+  if (conduce) {
+    if (!vigenteHoy(t.licenciaMTC)) f.push('Licencia MTC');
+    if (!vigenteHoy(t.licenciaInterna)) f.push('Licencia Interna');
+  }
+  return f;
+}
+
+app.get('/api/salidas/:id/detalle', requiere('consultor', 'ingsst', 'consulta'), async (req, res) => {
+  const { id } = req.params;
+  const sinNombres = req.usuario.rol === 'consulta'; // "registro, no culpa": Consulta ve agregados, sin nombres
+  const [fila] = await sql`select datos from registros where id = ${id} and tabla = 'salidas'`;
+  if (!fila) return res.status(404).json({ error: 'Salida no encontrada' });
+  const s = fila.datos;
+
+  const [filasResp, filasRep, filasPre, filasAcc, filasNov] = await Promise.all([
+    sql`select datos from registros where tabla = 'respuestas' and datos->>'salidaId' = ${id}`,
+    sql`select datos from registros where tabla = 'reportes' and datos->>'salidaId' = ${id}`,
+    sql`select datos from registros where id = ${s.preusoId ?? ''} and tabla = 'preusos'`,
+    sql`select datos - 'foto' as datos from registros where tabla = 'acciones' order by hora_servidor limit 2000`,
+    sql`select datos - 'foto' as datos from registros where tabla = 'novedades' and datos->>'hora' >= ${s.horaInicio ?? ''} limit 500`,
+  ]);
+
+  const equipo = (s.equipo || []).map((tid, i) => {
+    const t = maestros.trabajadores.find((x) => x.id === tid);
+    const faltas = t ? faltasDe(t, tid === s.conductorId) : ['Sin ficha'];
+    return { nombre: sinNombres ? `Persona ${i + 1}` : (t?.nombre ?? tid), conductor: tid === s.conductorId, habilitado: !faltas.length, faltas };
+  });
+
+  const v = maestros.vehiculos.find((x) => x.id === s.vehiculoId);
+  const vehiculo = v && { placa: v.placa, soatVigente: vigenteHoy(v.soat) };
+
+  const p = filasPre[0]?.datos;
+  const preuso = p && {
+    resultado: p.resultado, hora: p.hora, placa: p.placa, observaciones: p.observaciones,
+    conductor: sinNombres ? null : p.conductor,
+    fallas: Object.entries(p.items || {}).filter(([, val]) => val === 'FALLA').map(([k]) => maestros.preuso.find((i) => i.id === k)?.texto ?? k),
+  };
+
+  const respuestas = filasResp.map((f) => f.datos);
+  const controles = maestros.controles.map((c) => ({
+    id: c.id, texto: c.texto, formulario: c.formulario, critico: !!c.critico,
+    historial: respuestas.filter((r) => r.controlId === c.id).sort((a, b) => a.hora.localeCompare(b.hora))
+      .map((r) => ({ valor: r.valor, motivo: r.motivo, tipo: r.tipo, hora: r.hora })),
+  }));
+
+  const reportes = filasRep.map((f) => f.datos).sort((a, b) => a.hora.localeCompare(b.hora))
+    .map((r) => ({ hora: r.hora, medio: r.medio, contacto: r.contacto, origen: r.origen }));
+  const contactos = reportes.filter((r) => r.contacto).map((r) => r.hora);
+  const ultimoContacto = contactos.at(-1) ?? s.horaInicio;
+  const vencido = s.estado === 'EN_CAMPO' && Date.now() > new Date(ultimoContacto).getTime() + 3 * 3600e3;
+
+  const todos = filasAcc.map((f) => f.datos);
+  const ids = new Set(todos.filter((a) => a.tipo === 'CREADA' && a.salidaId === id).map((a) => a.accionId));
+  const acciones = todos.filter((a) => ids.has(a.accionId)).map(({ registradoPor, foto, ...resto }) => resto);
+
+  const novedades = filasNov.map((f) => f.datos)
+    .filter((n) => (s.equipo || []).includes(n.trabajadorId) && (!s.horaRetorno || n.hora <= s.horaRetorno))
+    .sort((a, b) => a.hora.localeCompare(b.hora))
+    .map((n) => ({ hora: n.hora, tipoEtiqueta: n.tipoEtiqueta, urgente: n.urgente, descripcion: n.descripcion, gps: n.gps, trabajador: sinNombres ? null : n.trabajador }));
+
+  res.json({
+    salida: { id: s.id, ruta: s.ruta, estado: s.estado, horaInicio: s.horaInicio, horaRetorno: s.horaRetorno, retornoPrevisto: s.retornoPrevisto },
+    ultimoContacto, vencido, equipo, vehiculo, preuso, controles, reportes, acciones, novedades,
+  });
 });
 
 

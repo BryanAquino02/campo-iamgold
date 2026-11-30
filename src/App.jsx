@@ -418,9 +418,13 @@ function EnCampo({ salida, m }) {
   );
 }
 
+const ETQ_VALOR = { CONFORMA: 'Conforma', NO_CONFORMA: 'No conforma', NA: 'N/A' };
+
 function Base({ usuario }) {
   const [lista, setLista] = useState(null);
   const [error, setError] = useState('');
+  const [detalleId, setDetalleId] = useState(null);
+  const [cerradas, setCerradas] = useState(false);
   const puedeMarcar = puede(usuario.rol, 'marcarReporte');
 
   const cargar = () =>
@@ -442,30 +446,169 @@ function Base({ usuario }) {
     cargar();
   }
 
+  if (detalleId) return <DetalleSalida id={detalleId} onVolver={() => setDetalleId(null)} />;
   if (error) return <p className="bloqueo">{error}</p>;
   if (!lista) return <p>Cargando…</p>;
-  const activas = lista.filter((s) => s.estado === 'EN_CAMPO');
+
+  const visibles = lista
+    .filter((s) => cerradas || s.estado === 'EN_CAMPO')
+    .sort((a, b) => String(b.horaInicio).localeCompare(String(a.horaInicio)));
 
   return (
     <section>
-      <h2>Salidas en campo</h2>
-      {!activas.length && <p>No hay salidas activas.</p>}
+      <h2>Salidas</h2>
+      <label className="fila">
+        <input type="checkbox" checked={cerradas} onChange={(e) => setCerradas(e.target.checked)} /> Incluir salidas cerradas
+      </label>
+      {!visibles.length && <p>No hay salidas para mostrar.</p>}
       <table>
         <thead>
-          <tr><th>Ruta</th><th>Conductor</th><th>Último contacto</th><th>Estado</th>{puedeMarcar && <th></th>}</tr>
+          <tr><th>Ruta</th><th>Conductor</th><th>Inicio</th><th>Último contacto</th><th>Estado</th><th></th></tr>
         </thead>
         <tbody>
-          {activas.map((s) => (
+          {visibles.map((s) => (
             <tr key={s.id} className={s.vencido ? 'fila-alerta' : ''}>
               <td>{s.ruta}</td>
               <td>{s.conductor}</td>
+              <td>{fmt(s.horaInicio)}</td>
               <td>{fmt(s.ultimoReporte)}</td>
-              <td>{s.vencido ? 'Sin reporte: activar protocolo' : 'En plazo'}</td>
-              {puedeMarcar && <td><button onClick={() => recibido(s.id)}>Reporte recibido</button></td>}
+              <td>{s.estado === 'CERRADA' ? 'Cerrada' : s.vencido ? 'Sin reporte: activar protocolo' : 'En plazo'}</td>
+              <td>
+                <button onClick={() => setDetalleId(s.id)}>Ver detalle</button>
+                {puedeMarcar && s.estado === 'EN_CAMPO' && <button onClick={() => recibido(s.id)}>Reporte recibido</button>}
+              </td>
             </tr>
           ))}
         </tbody>
       </table>
+    </section>
+  );
+}
+
+function DetalleSalida({ id, onVolver }) {
+  const [d, setD] = useState(null);
+  const [error, setError] = useState('');
+
+  useEffect(() => {
+    const cargar = () =>
+      api(`/api/salidas/${id}/detalle`)
+        .then((r) => { if (!r.ok) throw new Error(`El servidor respondió ${r.status}`); return r.json(); })
+        .then((x) => { setD(x); setError(''); })
+        .catch((e) => setError(navigator.onLine ? e.message : 'El detalle necesita conexión.'));
+    cargar();
+    const i = setInterval(cargar, 30000);
+    return () => clearInterval(i);
+  }, [id]);
+
+  if (error) return <section><button onClick={onVolver}>← Volver</button><p className="bloqueo">{error}</p></section>;
+  if (!d) return <p>Cargando…</p>;
+
+  // El estado de cada acción sale de sus eventos: nada se edita, cada cambio es un registro nuevo
+  const mapa = {};
+  for (const e of [...d.acciones].sort((a, b) => a.hora.localeCompare(b.hora))) {
+    const a = (mapa[e.accionId] ??= { id: e.accionId });
+    if (e.tipo === 'CREADA') a.creada = e;
+    if (e.tipo === 'EVIDENCIA') a.evidencia = e;
+    if (e.tipo === 'CERRADA') a.cierre = e;
+  }
+  const acciones = Object.values(mapa).filter((a) => a.creada);
+
+  const historial = (c) =>
+    c.historial
+      .filter((h, i, l) => i === 0 || h.valor !== l[i - 1].valor || h.tipo === 'REVERIFICACION')
+      .map((h) => `${ETQ_VALOR[h.valor] ?? h.valor}${h.motivo ? ` (${h.motivo})` : ''}${h.tipo === 'REVERIFICACION' ? ' · re-verificado' : ''}`)
+      .join(' → ');
+
+  const s = d.salida;
+  return (
+    <section>
+      <button onClick={onVolver}>← Volver</button>
+      <h2>{s.ruta}</h2>
+      <p>
+        {s.estado === 'CERRADA' ? 'Cerrada' : 'En campo'} · Inicio: {fmt(s.horaInicio)} · Retorno previsto: {fmt(s.retornoPrevisto)}
+        {s.horaRetorno && <> · Retorno: {fmt(s.horaRetorno)}</>}
+      </p>
+      <p className={d.vencido ? 'alerta' : ''}>
+        Último contacto: {fmt(d.ultimoContacto)}{d.vencido ? ' · Sin reporte: activar protocolo' : ''}
+      </p>
+
+      <h3>Equipo y vehículo</h3>
+      <p><small>La habilitación se calcula con los datos de hoy, no los del momento de la salida.</small></p>
+      <table>
+        <thead><tr><th>Persona</th><th>Habilitación</th></tr></thead>
+        <tbody>
+          {d.equipo.map((p, i) => (
+            <tr key={i} className={p.habilitado ? '' : 'fila-alerta'}>
+              <td>{p.nombre}{p.conductor ? ' (conductor)' : ''}</td>
+              <td>{p.habilitado ? 'Habilitado' : `No habilitado: ${p.faltas.join(', ')}`}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      <p>Vehículo: {d.vehiculo ? `${d.vehiculo.placa} · SOAT ${d.vehiculo.soatVigente ? 'vigente' : 'vencido'}` : '—'}</p>
+
+      <h3>Pre-uso del vehículo</h3>
+      {!d.preuso ? <p>Sin pre-uso vinculado a esta salida.</p> : (
+        <p className={d.preuso.resultado === 'APTO' ? 'ok' : 'bloqueo'}>
+          {d.preuso.resultado === 'APTO' ? 'APTO' : 'NO APTO'} · {d.preuso.placa} · {fmt(d.preuso.hora)}
+          {d.preuso.conductor && <> · {d.preuso.conductor}</>}
+          {d.preuso.fallas.length > 0 && <><br />Fallas: {d.preuso.fallas.join('; ')}</>}
+          {d.preuso.observaciones && <><br />Observaciones: {d.preuso.observaciones}</>}
+        </p>
+      )}
+
+      {['Conducción de vehículos', 'Trabajo remoto'].map((f) => (
+        <div key={f}>
+          <h3>{f}</h3>
+          <table>
+            <thead><tr><th>Control</th><th>Resultado</th></tr></thead>
+            <tbody>
+              {d.controles.filter((c) => c.formulario === f).map((c) => (
+                <tr key={c.id} className={c.historial.some((h) => h.valor === 'NO_CONFORMA') ? 'fila-alerta' : ''}>
+                  <td>{c.texto}{c.critico && <strong> · crítico</strong>}</td>
+                  <td>{c.historial.length ? historial(c) : 'Sin registro'}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      ))}
+
+      <h3>Acciones correctivas</h3>
+      {!acciones.length ? <p>Sin acciones en esta salida.</p> : (
+        <ul>
+          {acciones.map((a) => (
+            <li key={a.id}>
+              <strong>{estadoDe(a)}</strong> · {a.creada.accion} · Responsable: {a.creada.responsable} · Plazo: {a.creada.plazo}
+              <br /><small>{a.creada.formulario}: {a.creada.controlTexto}</small>
+              {a.evidencia?.nota && <><br /><small>Evidencia: {a.evidencia.nota}</small></>}
+              {a.cierre?.nota && <><br /><small>Cierre: {a.cierre.nota}</small></>}
+            </li>
+          ))}
+        </ul>
+      )}
+
+      <h3>Reportes de comunicación</h3>
+      {!d.reportes.length ? <p>Sin reportes.</p> : (
+        <ul>
+          {d.reportes.map((r, i) => (
+            <li key={i}>{fmt(r.hora)} · {r.medio} · {r.contacto ? 'Contacto OK' : 'Sin contacto'} · {r.origen === 'base' ? 'registrado por la base' : 'registrado en campo'}</li>
+          ))}
+        </ul>
+      )}
+
+      <h3>Reportes del equipo</h3>
+      {!d.novedades.length ? <p>Sin reportes del equipo.</p> : (
+        <ul>
+          {d.novedades.map((n, i) => (
+            <li key={i} className={n.urgente ? 'alerta' : ''}>
+              {fmt(n.hora)}{n.trabajador && <> · <strong>{n.trabajador}</strong></>} · {n.tipoEtiqueta}
+              {n.descripcion && <> — {n.descripcion}</>}
+              {n.gps && <> · <a href={`https://maps.google.com/?q=${n.gps.lat},${n.gps.lng}`} target="_blank" rel="noreferrer">ubicación (±{Math.round(n.gps.precision)} m)</a></>}
+            </li>
+          ))}
+        </ul>
+      )}
     </section>
   );
 }
