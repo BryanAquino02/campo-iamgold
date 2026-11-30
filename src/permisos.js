@@ -2,7 +2,7 @@ export const VISTAS = {
   trabajador: ['estado'],
   supervisor: ['campo', 'estado'],
   consultor: ['base'],
-  ingsst: ['base', 'campo'],
+  ingsst: ['base'],
   consulta: ['base'],
 };
 
