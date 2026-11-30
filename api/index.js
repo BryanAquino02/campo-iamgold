@@ -110,4 +110,15 @@ app.get('/api/base', requiere('consultor', 'ingsst', 'consulta'), async (_, res)
   }));
 });
 
+// Salidas en curso del supervisor (para continuar desde otro dispositivo)
+app.get('/api/mis-salidas', requiere('supervisor'), async (req, res) => {
+  const filas = await sql`select datos from registros
+                          where tabla = 'salidas' and datos->>'estado' = 'EN_CAMPO' and datos->>'registradoPor' = ${req.usuario.id}`;
+  const salidas = filas.map((f) => f.datos);
+  const ids = new Set(salidas.map((s) => s.id));
+  const todos = await sql`select datos from registros where tabla = 'reportes'`;
+  const reportes = todos.map((f) => f.datos).filter((r) => ids.has(r.salidaId));
+  res.json({ salidas, reportes });
+});
+
 export default app;

@@ -85,3 +85,19 @@ export async function sincronizar() {
 window.addEventListener('online', sincronizar);
 document.addEventListener('visibilitychange', () => document.visibilityState === 'visible' && sincronizar());
 setInterval(sincronizar, 30000);
+
+export async function descargarMisSalidas() {
+  const r = await api('/api/mis-salidas');
+  if (!r.ok) throw new Error(`El servidor respondió ${r.status}`);
+  const { salidas, reportes } = await r.json();
+  const pendientes = new Set((await db.outbox.toArray()).map((o) => o.id));
+  const vigentes = new Set(salidas.map((s) => s.id));
+  await db.transaction('rw', db.salidas, db.reportes, async () => {
+    await db.salidas.bulkPut(salidas.filter((s) => !pendientes.has(s.id)));
+    await db.reportes.bulkPut(reportes.filter((x) => !pendientes.has(x.id)));
+    // Si se cerró desde otro dispositivo, aquí también se cierra
+    await db.salidas.where('estado').equals('EN_CAMPO')
+      .filter((s) => !vigentes.has(s.id) && !pendientes.has(s.id))
+      .modify({ estado: 'CERRADA' });
+  });
+}

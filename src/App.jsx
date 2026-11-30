@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
-import { db, guardar, uuid, ahora, sincronizar, api, leerSesion, guardarSesion, borrarSesion, descargarMaestros, descargarPreusos, descargarNovedades } from './db';
+import { db, guardar, uuid, ahora, sincronizar, api, leerSesion, guardarSesion, borrarSesion, descargarMaestros, descargarPreusos, descargarNovedades, descargarMisSalidas } from './db';
 import { bloqueos, faltasTrabajador, diasHasta } from './reglas';
 import { VISTAS, ETIQUETAS, puede } from './permisos';
 
@@ -168,6 +168,15 @@ function MiEstado({ usuario }) {
 function Campo() {
   const maestros = useLiveQuery(() => db.maestros.get('m'), []);
   const activa = useLiveQuery(() => db.salidas.where('estado').equals('EN_CAMPO').first(), []);
+
+  // Trae del servidor la salida en curso (por si se inició en otro dispositivo) y los reportes de la base
+  useEffect(() => {
+    const traer = () => descargarMisSalidas().catch(() => {});
+    traer();
+    const i = setInterval(traer, 15000);
+    return () => clearInterval(i);
+  }, []);
+
 
   async function descargar() {
     try {
