@@ -14,7 +14,7 @@ function obtenerGPS() {
     navigator.geolocation.getCurrentPosition(
       (p) => res({ lat: p.coords.latitude, lng: p.coords.longitude, precision: p.coords.accuracy }),
       () => res(null),
-      { timeout: 8000, maximumAge: 60000 },
+      { enableHighAccuracy: true, timeout: 15000, maximumAge: 0 },
     );
   });
 }
@@ -533,7 +533,7 @@ function Novedades({ lista }) {
         <li key={n.id} className={n.urgente ? 'alerta' : ''}>
           {fmt(n.hora)} · <strong>{n.trabajador}</strong> · {n.tipoEtiqueta}
           {n.descripcion && <> — {n.descripcion}</>}
-          {n.gps && <> · <a href={`https://maps.google.com/?q=${n.gps.lat},${n.gps.lng}`} target="_blank" rel="noreferrer">ubicación</a></>}
+          {n.gps && <> · <a href={`https://maps.google.com/?q=${n.gps.lat},${n.gps.lng}`} target="_blank" rel="noreferrer">ubicación (±{Math.round(n.gps.precision)} m)</a></>}
           {n.tieneFoto && !fotos[n.id] && <> <button onClick={() => verFoto(n.id)}>Ver foto</button></>}
           {fotos[n.id] && <div><img src={fotos[n.id]} alt="Foto del reporte" style={{ maxWidth: '100%' }} /></div>}
         </li>
