@@ -12,7 +12,37 @@ db.version(1).stores({
 export const uuid = () => crypto.randomUUID();
 export const ahora = () => new Date().toISOString();
 
-// Guarda localmente y deja el registro en la cola, en una sola transacción
+// ---------- Sesión (queda guardada en el celular para trabajar sin señal) ----------
+export function leerSesion() {
+  try {
+    const s = JSON.parse(localStorage.getItem('sesion'));
+    return s && s.exp > Date.now() ? s : null;
+  } catch {
+    return null;
+  }
+}
+export const guardarSesion = (s) => localStorage.setItem('sesion', JSON.stringify(s));
+export const borrarSesion = () => localStorage.removeItem('sesion');
+
+export function api(ruta, opciones = {}) {
+  const s = leerSesion();
+  return fetch(ruta, {
+    ...opciones,
+    headers: {
+      'Content-Type': 'application/json',
+      ...(s ? { Authorization: `Bearer ${s.token}` } : {}),
+      ...opciones.headers,
+    },
+  });
+}
+
+export async function descargarMaestros() {
+  const r = await api('/api/maestros');
+  if (!r.ok) throw new Error(`El servidor respondió ${r.status}`);
+  await db.maestros.put({ k: 'm', data: await r.json(), fecha: ahora() });
+}
+
+// ---------- Guardado local + cola de envío ----------
 export async function guardar(tabla, registro) {
   await db.transaction('rw', db.table(tabla), db.outbox, async () => {
     await db.table(tabla).put(registro);
@@ -22,16 +52,12 @@ export async function guardar(tabla, registro) {
 
 let enCurso = false;
 export async function sincronizar() {
-  if (enCurso || !navigator.onLine) return;
+  if (enCurso || !navigator.onLine || !leerSesion()) return;
   enCurso = true;
   try {
     for (const item of await db.outbox.orderBy('seq').toArray()) {
       const registro = await db.table(item.tabla).get(item.id);
-      const r = await fetch(`/api/sync/${item.tabla}/${item.id}`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(registro),
-      });
+      const r = await api(`/api/sync/${item.tabla}/${item.id}`, { method: 'PUT', body: JSON.stringify(registro) });
       if (!r.ok) break; // se reintenta en el próximo ciclo, respetando el orden
       await db.outbox.delete(item.seq);
     }
